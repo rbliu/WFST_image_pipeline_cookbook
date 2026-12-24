@@ -1,10 +1,14 @@
 # WFST Pipeline cookbook | Process a night of observations with the LSST Science Pipelines
 
+> **Before you start** Ask your instructor for your personal PostgreSQL configuration file. Check that the compute node can read `DATA`, `STACK`, `OBS`, `MAIN`, and `REF`. Set the paths and partition for your cluster as described in Section 2. Create a new working directory on shared storage and leave the input files unchanged.
+
 **From one night of g-band exposures to a coadd and a difference image of the same field**
 
 Open a WFST image and pick a star. Where is it on the sky? Do you measure the same brightness in both exposures? Will the star disappear when you subtract one image from the other? These questions introduce astrometry, photometry, and image differencing. Starting with 5 twilight flats and 10 science exposures, you’ll manage the data with `butler`, run the LSST Science Pipelines with `pipetask`, and read the results in Python.
 
 This cookbook follows the tutorial format of [LSST Getting Started](https://pipelines.lsst.io/getting-started/index.html). The commands use the WFST instrument package and project settings installed on the server. Work through Sections 1–14 in order in **Bash on Linux**. You can skip subsections marked “Optional.” Check the results of each run before moving on. Refer to Section 15 for batch jobs and troubleshooting.
+
+**What can you compare with the example run?** The results below come from LSST build b7722. We ingested all ten science exposures, processed visits 364253 and 364257 through joint calibration and coaddition, and used 364253 as the template for CCD4 of 364257. For the optional eight visits we checked the single-frame quantum graph only. If you change the inputs or software, check the dataset IDs and products before comparing numbers.
 
 | Sections | Key question | What you’ll produce |
 | --- | --- | --- |
@@ -54,15 +58,15 @@ The images have already had their overscan and bias levels subtracted, and the r
 
 | Variable | Example value or meaning | What to do |
 | --- | --- | --- |
-| `WORK` | `$HOME/wfst_lesson_260810` | **Choose a writable directory with plenty of free space** that the compute nodes can access. Start with an empty directory. |
+| `WORK` | `$HOME/wfst_lesson_260810` | **Choose an empty directory on shared storage** with write access and enough space. Check that the compute nodes can access it. |
 | `DATA` | `/path/to/WFST_quick_start` | Use the root directory of your exercise data. For other data, update the logs, subdirectories, and time conventions as well. |
 | `MAIN` | `/path/to/WFST_main` | Use this directory for read-only access to the WFST scripts, YAML files, and configuration files. |
 | `STACK`, `OBS` | `/path/to/lsstsw`, `/path/to/obs_wfst` | Use your LSST and instrument package directories. The example uses `lsst-scipipe-10.0.0` (Linux64). Check that Python can import `wfst`. |
 | `REF` | `/path/to/ref_cats` | Check that you can read the index files and every FITS file they reference. |
 | `REPO`, `TAG` | Personal repository and output collection prefix | These use `WORK`, your username, and the exercise version. Choose a new version number when you change the configuration. |
-| `J` | Number of worker processes per `pipetask` invocation | This exercise uses SQLite with a single worker. See Section 15 for parallel processing. |
+| `J` | Number of worker processes per `pipetask` invocation | Start with `J=1`. Use Section 15 to choose a higher value based on the node resources and the number of independent tasks. |
 
-Working copies of the 135 floating-point images alone take about 43 GiB. Intermediate flat-field products, masks, variance planes, and warped images need additional space. Use `df -h` to check the available space first. The following Slurm command starts an interactive session. Replace `YOUR_PARTITION` with a partition available on your cluster. Adjust the time limit and memory as needed.
+The UTC working copies of the 135 images took about 43 GiB. Building master flats used another 24 GiB, and processing the two science visits used about 22 GiB. Allow at least 130 GiB per student for the main exercise, including joint calibration, coaddition, template construction, and differencing. Reserve more space for the eight optional visits. Check capacity with `df -h`. The following Slurm command starts an interactive session. Replace `YOUR_PARTITION` with a partition available on your cluster. Adjust the time limit and memory as needed.
 
 ```bash
 srun -p YOUR_PARTITION --nodes=1 --ntasks=1 --cpus-per-task=4 --mem=64G --time=08:00:00 --pty bash -l
@@ -91,7 +95,7 @@ setup -j -r "$OBS"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export MPLBACKEND=Agg
 export J=1
-export REPO="$WORK/repo"
+export REPO="$WORK/repo_pg"
 export DRP="$MAIN/pipelines/DRP_v29_refcat_ps1_griz.yaml"
 export COADD="$MAIN/coadd_test2/DRP_v29_coadd.yaml"
 export CP="$CP_PIPE_DIR/pipelines/_ingredients/cpFlat.yaml"
@@ -128,18 +132,37 @@ ls -l "$DRP" "$COADD" "$CP" "$MAIN/config/makeSkyMap.py"
 | Collection | A `RUN` holds the outputs of one processing run. A `CHAINED` collection searches multiple collections in order. A `TAGGED` collection groups selected existing datasets. A `CALIBRATION` collection supplies calibrations by validity interval. |
 | Registry and Datastore | The Registry tracks dataset types, IDs, collections, and their relationships. The Datastore manages the files. Query Butler for paths instead of guessing filenames. |
 
+SQLite stalled while creating the Registry on the teaching cluster’s shared filesystem during the example run. Use PostgreSQL for the Butler Registry and keep images and catalogs in your own working directory. Replace `$HOME/config/my-butler-seed.yaml` after `--seed-config` with the file your instructor assigned to you. Check that it points to your own empty schema, a separate namespace in the database. The cluster environment handles authentication. Keep the configuration and credentials on the cluster.
+
 Run these initialization commands once for a **new personal repository**. Registering the instrument tells the pipelines the positions and sizes of the 9 CCDs and which filters the camera uses. A SkyMap divides the sky into large regions called tracts, then subdivides each tract into patches. Exposures of the same region will be projected onto a common pixel grid.
 
 ```bash
-butler create "$REPO"
+(
+set -e
+butler create "$REPO" --seed-config "$HOME/config/my-butler-seed.yaml"
 butler register-instrument "$REPO" wfst._instrument.WFSTCamera
-butler write-curated-calibrations "$REPO" WFST --collection WFST/calib
+if ! butler write-curated-calibrations "$REPO" WFST --collection WFST/calib \
+     > "$WORK/logs/curated.log" 2>&1; then
+  cat "$WORK/logs/curated.log"
+  grep -Fxq 'LookupError: Package wfst_data not found' "$WORK/logs/curated.log" || exit 1
+fi
+python - <<'PY'
+from lsst.daf.butler import Butler
+import os
+b = Butler.from_config(os.environ["REPO"], writeable=False)
+cam = b.get("camera", instrument="WFST", collections=["WFST/calib"])
+assert sorted(d.getId() for d in cam) == list(range(9))
+print("Camera read back, detectors", len(cam))
+PY
 butler register-skymap "$REPO" -C "$MAIN/config/makeSkyMap.py" -c name="$SKY"
 
 butler query-dimension-records "$REPO" detector --where "instrument='WFST'"
 butler query-datasets "$REPO" camera --collections WFST/calib
 butler query-datasets "$REPO" skyMap --collections skymaps
+)
 ```
+
+**If you see a message about `wfst_data`** — On this installation, `write-curated-calibrations` reports `LookupError: Package wfst_data not found` after writing the camera. The commands above log the output and allow the camera check to proceed for this specific error. You can ignore it if Butler reads the camera back from `WFST/calib` with detector IDs 0–8. For other errors or a failed readback, inspect `logs/curated.log`. Registering the sky map took about six minutes. Wait for the command to return after it prints the last tract.
 
 **Check your results** — Look for detector IDs 0–8, the `camera` dataset, and `wfst_rings_v1`. This project uses a rings SkyMap with 120 rings, a TAN projection, a pixel scale of 0.33 arcseconds per pixel, and 1 arcminute of overlap between tracts. If you change the SkyMap, determine the tract and patch IDs again.
 
@@ -318,6 +341,8 @@ assert len(counts) == 15 and set(counts.values()) == {9}
 PY
 ```
 
+**Example result** — Each of the 15 exposures had nine `raw` datasets, for a total of 45 flat images and 90 science images. All warnings about missing pointing or rotation information in this run came from twilight flats. Check the observation type by exposure ID. Science exposures need a valid pointing and rotation angle.
+
 <a id="single"></a>
 
 ## 6 Build master flats from five twilight exposures
@@ -365,7 +390,7 @@ pipetask run "${flat_args[@]}" --register-dataset-types -j "$J"
 butler query-datasets "$REPO" flat --collections "$FLAT"
 ```
 
-**Check your results** — Look for nine `WFST-G` flats, one per detector. The example below samples pixels from CCD4 for a quick look at the distribution of responses. The master flat retains its full resolution.
+**Check your results** — Look for nine `WFST-G` flats, one per detector. The loop opens one full-resolution flat at a time, finds nonfinite or nonpositive responses on each CCD, and samples the distribution on CCD4.
 
 ```bash
 python - <<'PY'
@@ -374,15 +399,24 @@ from lsst.daf.butler import Butler
 b = Butler.from_config(os.environ["REPO"], collections=[os.environ["FLAT"]])
 refs = b.query_datasets("flat")
 assert {r.dataId["detector"] for r in refs} == set(range(9)) and len(refs) == 9
-ref = next(r for r in refs if r.dataId["detector"] == 4)
-f = b.get(ref)
-a = f.image.array[::16, ::16]
-print("CCD4 response percentiles", np.nanpercentile(a, [5, 50, 95]))
-print("Fraction of sampled pixels with nonpositive or invalid values", np.mean(~np.isfinite(a) | (a <= 0)))
+for ref in sorted(refs, key=lambda r: r.dataId["detector"]):
+    f = b.get(ref)
+    a = f.image.array
+    invalid = ~np.isfinite(a) | (a <= 0)
+    y, x = np.nonzero(invalid)
+    print("CCD", ref.dataId["detector"], "invalid pixels", len(x),
+          "with zero mask", (f.mask.array[invalid] == 0).sum())
+    if len(x):
+        print("Zero-based bounds (xmin, xmax, ymin, ymax)", x.min(), x.max(), y.min(), y.max())
+    if ref.dataId["detector"] == 4:
+        print("CCD4 response percentiles", np.nanpercentile(a[::16, ::16], [5, 50, 95]))
+    del f, a, invalid
 PY
 ```
 
 This exercise uses the project’s standard `cpFlat` normalization and combination steps. A separate research workflow normalizes all nine CCDs in an exposure by a single value measured in the valid region of CCD4. Keep each workflow paired with its own preprocessing steps and calibration files.
+
+**Example result** — The 5th, 50th, and 95th percentiles of the sampled response on CCD4 were about 1.015, 1.062, and 1.097. CCDs 0, 2, 3, 5, and 7 had a total of 21,705 nonfinite or nonpositive response pixels. All had a flat mask value of zero. On CCD2, 1,896 negative values fell within x = 1518–1520 and y = 3972–4615 (zero-based). Inspect `array[3972:4616, 1518:1521]` and use `invalid` to locate the affected pixels within this box. The same columns show defects in both science exposures. Use CCD4 for the comparison in this exercise. For a full-field analysis, flag sources whose apertures overlap those pixels and check their masks. To correct bad columns, test a defect mask in a separate practice repository before applying the flat again.
 
 ### 6.3 Set the validity interval for the flats
 
@@ -429,7 +463,7 @@ butler query-datasets "$REPO" visitSummary preSourceTable_visit --collections "$
 3. The same task uses Gaia DR3 to fit the World Coordinate System (WCS), which maps pixels to sky coordinates. It uses PS1 and the WFST color terms to derive a PhotoCalib, which converts instrumental fluxes to physical fluxes or magnitudes. The single-frame configuration selects PS1 reference stars with `g ≤ 21`.
 4. `transformPreSourceTable` converts `preSource` to `preSourceTable`. Then `consolidatePreSourceTable` combines the CCD tables for each visit into `preSourceTable_visit`. Finally, `consolidateVisitSummary` gathers the calibration information from each `calexp` into `visitSummary`. The current `#single` subset includes all three tasks.
 
-**Check your results** — For the two visits, expect 18 `calexp/src` pairs in total, plus one `preSourceTable_visit` and one `visitSummary` per visit. Check the detector IDs for missing CCDs, including the IDs listed in each summary table.
+**Check your results** — For the two visits, expect 18 `calexp/src` pairs in total, plus one `preSourceTable_visit` and one `visitSummary` per visit. Check the detector IDs for missing CCDs, including the IDs listed in each summary table. The example graph contained 58 quanta. Across all nine CCDs, the standard `src` catalogs contained 276,432 rows for visit 364253 and 326,352 for visit 364257.
 
 | Product | How to use it |
 | --- | --- |
@@ -474,6 +508,8 @@ lo, hi = np.nanpercentile(a, [10, 99.5])
 fig, ax = plt.subplots(figsize=(7, 7))
 ax.imshow(a, origin="lower", cmap="gray", vmin=lo, vmax=hi)
 ax.set_title("WFST g   364253   (8 px / display pixel)")
+ax.set_xlabel("x / 8")
+ax.set_ylabel("y / 8")
 fig.savefig(os.path.join(os.environ["WORK"], "plots/single.png"), dpi=160)
 for rec in src:
     f, e = rec.getPsfInstFlux(), rec.getPsfInstFluxErr()
@@ -492,7 +528,7 @@ else:
 PY
 ```
 
-Open `plots/single.png`. The grayscale limits affect only the display. To make a mosaic of all nine CCDs, arrange the rows from top to bottom as `6 7 8 / 3 4 5 / 0 1 2`. Use `np.rot90(a, 1)` to rotate the display copies of CCDs 1, 3, and 5 by 90° counterclockwise. Leave the native science pixels and WCS unchanged.
+Open `plots/single.png`. The grayscale limits affect only the display. To make a mosaic of all nine CCDs, arrange the rows from top to bottom as `6 7 8 / 3 4 5 / 0 1 2`. Use `np.rot90(a, 1)` to rotate the display copies of CCDs 1, 3, and 5 by 90° counterclockwise. Leave the native science pixels and WCS unchanged. Multiply the plotted coordinates by eight to recover the native pixel coordinates. On CCD4 of visit 364253, `src` contained 39,696 rows. The first star that passed these cuts in the example run was at (264.049257°, −5.903941°), with g = 18.67266 AB mag and S/N = 79.75.
 
 **Think about it** — Read visit 364257 the same way. Can you use a source ID from 364253 to find the same star in 364257? Each ID identifies a detection in one exposure. Match the stars across visits by comparing their sky coordinates. See the [LSST tutorial on displaying exposures and source tables](https://pipelines.lsst.io/getting-started/display.html).
 
@@ -507,10 +543,10 @@ Single-frame processing estimates the WCS and photometric scale for each image i
 ```bash
 butler query-datasets "$REPO" preSourceTable_visit visitSummary \
   --collections "$SF" --where "$PAIR"
-pipetask build -p "$DRP#jcal" --show tasks
+pipetask build -b "$REPO" -p "$DRP#jcal" --show task-graph
 ```
 
-Both visits need both datasets listed above. The `#jcal` subset includes two tasks that each use the source tables from the previous stage.
+Both visits need both datasets listed above. When previewing `#jcal`, use `-b "$REPO"` to look up registered dataset types and `--show task-graph` to see the connections. On this installation, `--show tasks` fails to resolve the two storage class declarations for `preSourceTable_visit`, even with `-b`. Both tasks below read source tables from the preceding stage.
 
 - `isolatedStarAssociation` matches isolated stars across exposures and produces `isolated_star_presources` and `isolated_star_presource_associations`. You will use these products in Section 10 to select a new sample of PSF stars.
 - `jointcal` reads `preSourceTable_visit`, `visitSummary`, the camera model, Gaia, and PS1. It fits the astrometric and photometric solutions across visits. The WFST configuration enables both photometric fitting and color terms. The task saves the results by tract and visit, with each table covering multiple CCDs.
@@ -531,6 +567,8 @@ butler query-datasets "$REPO" isolated_star_presources isolated_star_presource_a
 ```
 
 **Check your results** — An exposure can overlap several tracts, so the query may return more than two rows. Compare the `tract, visit` pairs in the two output catalogs. Check that the CCD of interest has both a WCS and a PhotoCalib. If you find only single-frame solutions, start by checking the input star catalogs, the overlap between visits, and the reference catalog shards.
+
+**Read the log** — The two visits spanned ten tracts and produced 20 WCS catalogs and 20 photometric calibration catalogs, each with nine rows. This version of `jointcal` reports `Potentially bad fit: High chi-squared/ndof` if χ² per degree of freedom reaches 4 or more after convergence. We measured about 5.19 for astrometry and 5.23 for photometry. Count each source once per visit when combining tracts. Read back the solutions that the pipeline used and examine the position and magnitude differences in Section 14. The `pm_ra` warning during photometric calibration concerns the PS1 proper-motion format. Check the catalog name immediately above the warning.
 
 ## 10 Use the joint solutions for coaddition and the final source tables
 
@@ -564,6 +602,8 @@ Follow the data through the task graph in this order.
 | `updateVisitSummary` | Collects the new PSF, aperture corrections, and both joint solutions in `finalVisitSummary` |
 | `writeRecalibratedSourceTable` | Uses `src` and the final visit summary to produce `source` |
 | `transformSourceTable`, `consolidateSourceTable` | Produce `sourceTable` for each CCD and `sourceTable_visit` for each visit |
+
+Look for `Aperture correction for base_PsfFlux` in the log to confirm the PSF flux aperture correction. In the example run, `ext_gaap_GaapFlux_1_15x_0_5` had no suitable reference stars. Treat that column as uncorrected. The exercise uses PSF fluxes.
 
 The original `calexp` retains its single-frame calibration. The direct warping task will read the WCS, PhotoCalib, PSF, and aperture corrections from `finalVisitSummary`. The following example checks CCD4 and compares the sky coordinates that the two WCS solutions assign to the same pixel.
 
@@ -659,7 +699,14 @@ bbox.grow(40)
 tiles = sorted(fields(b.get("calexp.wcs", **key), bbox))
 assert tiles
 print("Candidate patches for the difference imaging template", tiles)
-clause = " OR ".join(f"(tract={t} AND patch={p})" for t, p in tiles)
+from collections import defaultdict
+by_tract = defaultdict(list)
+for t, p in tiles:
+    by_tract[t].append(p)
+clause = " OR ".join(
+    f"(tract={t} AND patch IN ({','.join(map(str, ps))}))"
+    for t, ps in sorted(by_tract.items())
+)
 with (Path(os.environ["WORK"]) / "fields.sh").open("w") as f:
     print(f"export TRACT={tr} PATCH={pa}", file=f)
     print("export TEMPLATE_TILES=" + shlex.quote("(" + clause + ")"), file=f)
@@ -669,6 +716,8 @@ source "$WORK/fields.sh"
 export CELL="skymap='$SKY' AND tract=$TRACT AND patch=$PATCH AND band='g'"
 echo "$CELL"
 ```
+
+The nominal pointing fell in tract 8436, patch 24. The script selected tract 8435, patch 15, where both exposures covered all 49 sample points. The difference template needed 20 candidate patches across four tracts. A separate `patch IN (...)` clause for each tract preserves the correct pairs and speeds up graph construction. If you created `fields.sh` with an earlier edition, rerun this section before Section 13.
 
 Start with a patch where both images cover close to 49 sample points. Check the mask and the per-pixel exposure count map for the actual coverage. To try a different patch, change `TRACT` and `PATCH`, then redefine `CELL`. In a new terminal, source `env.sh` followed by `fields.sh`, then rerun the `CELL` definition above.
 
@@ -722,7 +771,7 @@ print("Fraction of pixels covered by both visits", np.mean(n == 2))
 PY
 ```
 
-**Check your results** — A pixel with `nImage=0` has no valid input. A count of 1 means that only one exposure contributed, and a count of 2 means that both did. `deepCoadd_inputMap` also shows the sky coverage of the inputs. Estimate depth separately for regions with one and two visits.
+**Check your results** — A pixel with `nImage=0` has no valid input. A count of 1 means that only one exposure contributed, and a count of 2 means that both did. `deepCoadd_inputMap` also shows the sky coverage of the inputs. Estimate depth separately for regions with one and two visits. In the 4150 × 4150 count map for tract 8435, patch 15, 17,219,889 pixels had two inputs and 111 had one. Every pixel had coverage.
 
 ## 12 Detect, deblend, and measure sources on the coadd
 
@@ -753,6 +802,8 @@ butler query-datasets "$REPO" deepCoadd_ref --collections "$MB" \
 | mergeMeasurements | Chooses a reference position and shape for each object | `deepCoadd_ref`, stored by tract and patch |
 | forcedPhotCoadd | Measures flux in each band while holding reference parameters such as position fixed | `deepCoadd_forced_src` |
 
+The seven tasks took about 31 minutes in the example run, including about 16 minutes for `measure`. A single patch in one band gives `measure` just one quantum. Progress messages can be about ten minutes apart. Check `squeue` and look for `Measurement complete for` in the log before querying the finished catalogs.
+
 **Why list all seven tasks?** The `#multiband` subset in the local griz YAML omits `deconvolve`, which the installed deblender requires. The instrument configuration also requests the full match table, so enable `doMatchSources`. Using the full PS1 dataset type name that you registered earlier saves you from having to register a separate `ps1` alias. For color measurements, first make coadds in several bands for the same patch. Then remove the g-only restriction and run these seven tasks together.
 
 ### Mark the detected sources on the coadd
@@ -774,13 +825,18 @@ a = im.image.array
 x = np.asarray(cat.getX()) - im.getX0()
 y = np.asarray(cat.getY()) - im.getY0()
 ok = np.isfinite(x) & np.isfinite(y)
-if "detect_isPrimary" in cat.schema.getNames():
-    ok &= cat["detect_isPrimary"]
-print("Catalog rows, selected rows", len(cat), ok.sum())
+primary = ok & cat["detect_isPrimary"]
+other = ok & ~primary & (cat["deblend_nChild"] == 0)
+print("All measurements, primary rows", len(cat), primary.sum())
+print("Left side with coordinates, inside the tract inner region", (ok & (x < 1800)).sum(),
+      (ok & (x < 1800) & cat["detect_isTractInner"]).sum())
 lo, hi = np.nanpercentile(a[n > 0], [10, 99.5])
 fig, ax = plt.subplots(1, 2, figsize=(12, 6), layout="constrained")
 ax[0].imshow(a, origin="lower", cmap="gray", vmin=lo, vmax=hi)
-ax[0].scatter(x[ok], y[ok], s=9, facecolors="none", edgecolors="orange", linewidths=0.4)
+for label, mask, color in [("Other leaves", other, "#52dcf7"), ("Primary", primary, "orange")]:
+    ax[0].scatter(x[mask], y[mask], s=4, facecolors="none", edgecolors=color,
+                  linewidths=0.4, label=label)
+ax[0].legend(loc="lower center", ncol=2, markerscale=3)
 ax[0].set_title("Coadd and source positions")
 m = ax[1].imshow(n, origin="lower", cmap="viridis", vmin=0, vmax=2, interpolation="nearest")
 ax[1].set_title("Contributing visits")
@@ -789,7 +845,7 @@ fig.savefig(os.path.join(os.environ["WORK"], "plots/coadd.png"), dpi=180)
 PY
 ```
 
-`detect_isPrimary` selects the primary measurements, reducing double counting in overlapping patches and from parent detections that the deblender split into children. Open `plots/coadd.png` and zoom in on a few isolated stars. Check that the circles are centered on the stars.
+`detect_isPrimary` selects primary measurements to reduce double counting from patch overlaps and deblended parents. Open `plots/coadd.png`. Orange circles show primary measurements, and blue circles show other sources without children. In tract 8435, patch 15, there were 6,047 primary measurements among 22,444 rows. `deepCoadd_ref` and `deepCoadd_forced_src` also had 22,444 rows each. All 10,215 measurements at local x < 1800 lay outside the tract’s inner region. Plotting only primary sources leaves an apparent gap there. Check the coverage map, then zoom in to see how well the circles line up with isolated stars.
 
 <a id="difference"></a>
 
@@ -817,12 +873,17 @@ butler query-datasets "$REPO" calexp visitSummary --collections "$ONLY"
 
 **Check your results** — Every row should have visit 364253. Look for `visitSummary` and the `calexp` datasets covering the target region. The template input collections below include only this tagged collection, the sky map, and the camera calibrations. Use the candidate patches from Section 11.1 to cover the entire science CCD, including its edges.
 
+**Where does the PSF come from?** In this run, `visitSummary` supplied the WCS and PhotoCalib. The PSF and aperture corrections were in `calexp`. Set `makeDirectWarp:useVisitSummaryPsf=False` **only for this template** to read those two quantities from the same visit and detector. Section 11 uses `finalVisitSummary`, which contains all four components. Keep its settings unchanged.
+
+**Resuming an earlier edition only.** If you already built `$ONLY` and got `No PSF found in visit summary` with no templates, keep `$ONLY`. Regenerate the sky selection in Section 11.1, run `export TMPL="$TAG/template_psf_v02" DIA="$TAG/diff_psf_v02"` to select two empty RUNs, and resume with the next code block. In a new shell, restore both variables after loading `env.sh`.
+
 ```bash
 source "$WORK/fields.sh"
 template_args=(
   -b "$REPO" -i "$ONLY,skymaps,WFST/calib" --output-run "$TMPL"
   -p "$COADD#coadd"
   -c makeDirectWarp:connections.visit_summary=visitSummary
+  -c makeDirectWarp:useVisitSummaryPsf=False
   -c selectDeepCoaddVisits:connections.visitSummaries=visitSummary
   -c assembleCoadd:doNImage=True
   -c assembleCoadd:assembleStaticSkyModel.calcErrorFromInputVariance=True
@@ -833,6 +894,8 @@ pipetask run "${template_args[@]}" --register-dataset-types -j "$J"
 butler query-datasets "$REPO" deepCoadd --collections "$TMPL"
 ```
 
+**Read back the actual templates.** With the old settings, all 80 quanta finished but produced no templates. Reading the PSF from `calexp` produced 20 `deepCoadd` images with 76.6%–100% valid coverage. Each had only visit 364253 as input, with a maximum count of one. Check each patch with the code below.
+
 For a single-exposure template, the static sky model uses the input variance to estimate the uncertainty. With only one observation, you cannot compare exposures to identify artifacts reliably. Some candidate patches near the edges may have no valid coverage. Check which visits actually contributed to each template patch. In Section 14, you will also check for valid pixels near the center of CCD4.
 
 ```bash
@@ -842,12 +905,13 @@ from lsst.daf.butler import Butler
 b = Butler.from_config(os.environ["REPO"], collections=[os.environ["TMPL"]])
 refs = b.query_datasets("deepCoadd", where="band='g'")
 assert refs, "No template images found. Check the warping and coaddition logs."
+print("Template patches written", len(refs))
 for ref in refs:
     im = b.get(ref)
     visits = {int(r.getId()) for r in im.getInfo().getCoaddInputs().visits}
     n = b.get("deepCoadd_nImage", dataId=ref.dataId).array
     print(ref.dataId["tract"], ref.dataId["patch"], visits, "fraction with valid coverage", np.mean(n > 0))
-    assert visits == {364253} and n.max() == 1
+    assert visits == {364253} and n.max() == 1 and (n > 0).any()
 PY
 ```
 
@@ -881,7 +945,7 @@ tasks:
     config:
       connections.coaddName: deep
       connections.science: calexp
-      doSkySources: false
+      doSkySources: true
 YAML
 pipetask build -p "$WORK/config/difference.yaml" --show pipeline-graph
 ```
@@ -890,13 +954,22 @@ pipetask build -p "$WORK/config/difference.yaml" --show pipeline-graph
 2. `subtractImages` fits an Alard–Lupton convolution kernel to stars to match the PSFs and flux scales of the two images. It also fits the background difference. With `mode: auto`, the task uses the measured PSFs to decide which image to convolve. Keep the matched image `deepDiff_matchedExp`, the kernel `deepDiff_psfMatchKernel`, the stars used to fit the kernel `deepDiff_psfMatchSources`, and the difference image before detection `deepDiff_differenceTempExp`.
 3. `detectAndMeasureDiaSource` detects positive and negative residuals in the difference image, measures their positions and fluxes, and writes `deepDiff_differenceExp` and `deepDiff_diaSrc`. DIA stands for difference image analysis. This exercise ends with a single-epoch catalog of difference-image sources. Associating detections across nights and issuing alerts are separate steps.
 
+**Identify the convolution direction in the log.** The PSF full width at half maximum (FWHM) was 2.91 pixels in the science image and 3.22 pixels in the template. The log reported `Template PSF size is greater: convolving science image`. The pipeline convolved the sharper science image to match the broader template PSF before subtraction. Here `deepDiff_matchedExp` contains the template cropped to the science footprint and scaled to the science flux units. Check the `subtractImages` log for the direction. Of 990 stars entering the kernel fit, 702 contributed to the spatial model and 288 were rejected.
+
+**Why set `doSkySources: true`?** Noise from both exposures remains in the difference image. For each kernel star, the pipeline takes the mean absolute difference-image pixel value within its footprint and subtracts the corresponding average for blank sky. It divides the absolute value of this result by the mean absolute science-image pixel value in that footprint. The limits on the mean and standard deviation of the ratios are 0.2 and 0.4. Sampling blank sky changes this quality statistic and adds rows to the catalog. The subtraction and both thresholds stay the same.
+
+With blank-sky sampling disabled, the mean ratio was 0.498 and triggered `BadSubtractionError`. With the same difference image and kernel stars plus 100 blank positions, the mean was 0.0555 and the standard deviation was 0.1270. This ratio measures subtraction residuals. Section 14.2 tests stellar photometry separately. Count `sky_source=True` rows separately from astronomical detections.
+
 ### 13.3 Run image differencing on CCD4 of visit 364257
 
+**On a first run**, use the commands below. If you already have the intermediate products and only `detectAndMeasureDiaSource` failed with `BadSubtractionError`, go straight to “Rerun just the difference-source measurement” below.
+
 ```bash
+source "$WORK/fields.sh"
 export TARGET="instrument='WFST' AND visit=364257 AND detector=4 AND band='g'"
 diff_args=(
   -b "$REPO" -i "$TMPL,$SF,skymaps,WFST/calib" --output-run "$DIA"
-  -p "$WORK/config/difference.yaml" -d "$TARGET"
+  -p "$WORK/config/difference.yaml" -d "$TARGET AND skymap='$SKY' AND $TEMPLATE_TILES"
 )
 pipetask qgraph "${diff_args[@]}" --show graph
 pipetask run "${diff_args[@]}" --register-dataset-types -j "$J"
@@ -905,7 +978,40 @@ butler query-datasets "$REPO" deepDiff_templateExp deepDiff_matchedExp \
   --collections "$DIA" --where "$TARGET" --show-uri
 ```
 
-**Check your results** — The input collections should include `$TMPL`. Exclude `$STACKED` and any chain containing the two-visit coadd. Each differencing task should process CCD4 once. The selection applies only to the science image. The collection you created in the previous step already determines which template to use.
+**Check your results** — The input collections should include `$TMPL`. Exclude `$STACKED` and any chain containing the two-visit coadd. Each of the three tasks should process CCD4 once. `$TARGET` selects the science visit and detector. Keep all tracts in `$TEMPLATE_TILES` from Section 11.1 to select the overlapping template patches. For queries on difference products, use `$TARGET` alone. Adding the sky selection reduced graph construction from almost three minutes to about nine seconds in this run. The same 20 template dataset IDs appeared in both graphs.
+
+#### Rerun just the difference-source measurement (earlier editions)
+
+If all three tasks succeeded, go to Section 14. Use this recovery procedure only if `deepDiff_templateExp`, `deepDiff_matchedExp`, `deepDiff_differenceTempExp`, and `deepDiff_psfMatchSources` are present and the residual ratio caused `detectAndMeasureDiaSource` to fail.
+
+1. Record the original difference RUN and point `$DIA` to it. Save a copy of the old YAML. Follow Section 13.2 to write the new `$WORK/config/difference.yaml` with `doSkySources: true`.
+2. Run only the measurement task in a new RUN. Choose unused names for the RUN and the chained collection. The chain will search the new results first. If you switch shells, load the environment and restore the collection variables you used.
+
+```bash
+(
+set -e
+IN="$DIA"
+OUT="$TAG/diff_sky_v03"
+READY="$TAG/diff_ready_v03"
+TARGET="instrument='WFST' AND visit=364257 AND detector=4 AND band='g'"
+retry=(
+  -b "$REPO" -i "$IN,$SF,skymaps,WFST/calib" --output-run "$OUT"
+  -p "$WORK/config/difference.yaml#detectAndMeasureDiaSource" -d "$TARGET"
+)
+pipetask qgraph "${retry[@]}" --show graph
+pipetask run "${retry[@]}" --register-dataset-types -j 1
+butler query-datasets "$REPO" deepDiff_differenceExp deepDiff_diaSrc \
+  --collections "$OUT" --where "$TARGET" --show-uri
+butler collection-chain "$REPO" "$READY" "$OUT" "$IN"
+)
+if [[ $? -eq 0 ]]; then
+    export DIA="$TAG/diff_ready_v03"
+else
+    echo "Check the recovery log. DIA retains its original value."
+fi
+```
+
+Check that both `deepDiff_differenceExp` and `deepDiff_diaSrc` come from the new RUN. Keep the earlier difference image for troubleshooting. In a new shell, run `export DIA="$TAG/diff_ready_v03"` after `source ./env.sh` to read the products through the chain in Section 14. Substitute your own chain name if you changed it.
 
 ## 14 Inspect the results
 
@@ -924,7 +1030,12 @@ sci = b.get("calexp", **key)
 tpl = b.get("deepDiff_templateExp", **key)
 dif = b.get("deepDiff_differenceExp", **key)
 cat = b.get("deepDiff_diaSrc", **key)
-print("Number of difference-image detections", len(cat))
+sky = np.asarray(cat["sky_source"], dtype=bool)
+print("Total rows, blank positions, detected candidates", len(cat), sky.sum(), (~sky).sum())
+cat = cat[~sky].copy(deep=True)
+for field in ("ip_diffim_DipoleFit_flag", "base_PsfFlux_flag"):
+    if field in cat.schema.getNames():
+        print(field, "flagged rows", int(cat[field].sum()))
 x, y = sci.getBBox().getCenterX(), sci.getBBox().getCenterY()
 fig, axes = plt.subplots(1, 3, figsize=(13, 4.5), layout="constrained")
 for ax, exp, title in zip(axes, (sci, tpl, dif), ("Science", "Template", "Difference")):
@@ -947,7 +1058,13 @@ fig.savefig(os.path.join(os.environ["WORK"], "plots/difference.png"), dpi=170)
 PY
 ```
 
+**Check the counts and flags first.** Positive and negative peak counts from the two detection passes overlap. After merging, 4,804 detections entered measurement along with 100 blank positions. Pixel-quality cuts removed 472 objects. The final `deepDiff_diaSrc` had 4,432 rows, comprising 4,332 candidates and 100 blank positions. Of those candidates, 98 had both `ip_diffim_DipoleFit_flag` and `base_PsfFlux_flag` set.
+
+`DipoleFitPlugin` fits adjacent positive and negative lobes. `InvalidPsfError` means that the fit could not obtain a PSF supported by the inputs at a trial position. Trial positions can differ from the final centroid. Look up each logged ID in the final catalog and check its flags, mask, and template coverage. Keep failed records for diagnosis and skip the affected fit parameters.
+
 Open `plots/difference.png`. To inspect a particular candidate, set `x, y` to the values returned by `getX(), getY()` for its record in the difference source catalog. Near an edge, reduce the cutout radius until all three images cover the same area.
+
+**Try two examples.** Set `x, y = 6141, 2171` for the first plot and `x, y = 7684, 2933` for the second. Set `sl = np.s_[j-40:j+41, i-40:i+41]` and save the 81 × 81 pixel cutouts under different filenames. The first star is clear in both inputs. No difference candidate lies within 15 pixels. In the second example a diagonal streak appears only in the science exposure, and positive and negative lobes remain near a bright star in the difference image. The streak and failed-fit flags point to an artifact.
 
 | What you see | What to check first |
 | --- | --- |
@@ -1007,8 +1124,11 @@ PY
 ```
 
 - Define `Δg = g(364257) − g(364253)`. A positive value means the star appeared fainter in the second exposure. The median measures the overall offset. The robust scatter is `σMAD = 1.4826 × median(|Δg − median(Δg)|)`. P68 is the 68th percentile of the angular separations between matched stars.
+- We matched 3,087 pairs on CCD4. For these same stars, the single-frame calibration gave a median Δg of −0.00519 mag, a σMAD of 0.02454 mag, and a position P68 of 66.36 mas. With joint calibration the values were −0.00106 mag, 0.02457 mag, and 48.99 mas. The magnitude offset and position differences decreased while the photometric scatter changed little. To reproduce the comparison, run the measurement again using `visitSummary` and retain the source ID pairs common to both runs.
 - Both exposures contributed to the joint solution, so this comparison measures internal consistency. To assess absolute accuracy, select independent reference stars that were excluded from the fit. Propagate Gaia positions to the observing epoch and apply the same color terms to PS1 magnitudes. Record the sample size before and after each cut. Examine trends with magnitude, position, and crowding.
 - To estimate the coadd depth, group regions by the number of contributing visits in `deepCoadd_nImage`. Place equal-radius apertures on blank sky away from sources and bad pixels. Estimate the noise from the robust scatter of the summed aperture fluxes. For fluxes in nJy, the 5σ aperture depth in AB magnitudes is `31.4 − 2.5 log10(5 × σ_ap / nJy)`, where `σ_ap` is the aperture noise. Report the aperture radius, the correction for the fraction of light enclosed, and the number of visits. Resampling correlates the noise in neighboring pixels.
+
+In the region of `deepCoadd_calexp` with two contributing visits, we placed 5,000 nonoverlapping blank apertures of radius four pixels (1.32″). We excluded pixels within 12 pixels of source centers and pixels flagged for detection, defects, saturation, or interpolation. The σMAD of aperture sums was 1,261 nJy. The median noise from the square root of the summed pixel variances was only 717 nJy. The measured noise gives a 5σ aperture depth of g = 21.90 AB mag. The median PSF enclosed-energy fraction at 150 positions was 0.874, giving a total point-source depth of about 21.75 AB mag.
 
 **What to save**
 
@@ -1069,31 +1189,39 @@ CHECK
 Check the scripts for syntax errors, then submit the jobs in order. The `afterok` dependency requires the preceding job to exit successfully. The product checks prevent the next stage from starting if a detector is missing.
 
 ```bash
+(
+set -e
 for f in run_stage.sbatch single.sh joint.sh final.sh
 do
-  bash -n "$f" || break
+  bash -n "$f"
 done
-# Submit the jobs below only after all four scripts pass the syntax check.
+# Submit only after all four scripts pass the syntax check.
 jid=$(sbatch --parsable --job-name=wfst_single run_stage.sbatch single.sh)
 j2=$(sbatch --parsable --dependency=afterok:"$jid" --job-name=wfst_joint run_stage.sbatch joint.sh)
 j3=$(sbatch --parsable --dependency=afterok:"$j2" --job-name=wfst_final run_stage.sbatch final.sh)
-squeue -u "$USER"
-sacct -j "$jid,$j2,$j3" --format=JobID,JobName,State,Elapsed,ExitCode
+echo "single=$jid joint=$j2 final=$j3"
+squeue -j "$jid,$j2,$j3" -o "%.12i %.18j %.12T %.10M %R"
+)
+# Once the job starts, read the log from your working directory in another shell.
+# For example, if the output says single=12345, replace 12345 with the actual job ID.
+# tail -n 30 logs/wfst_single-12345.out
 ```
 
-This exercise uses the default SQLite registry, with one job writing at a time and `J=1`. For a larger project, start in an empty directory and use the **personal PostgreSQL schema** provided by your computing facility. In Section 3, you can create the repository with `butler create "$REPO" --seed-config "$HOME/config/my-butler-seed.yaml"`. First confirm that the configuration points to your own empty schema. The cluster environment supplies the credentials. Use separate repositories and schemas for exercises running concurrently.
+Slurm accounting was disabled on the teaching cluster, where `sacct` reported `Slurm accounting storage is disabled`. Use `squeue` while the job runs. Once it exits, inspect the logs and read back the expected Butler products. Check dependent jobs before resubmitting an interrupted stage.
 
 With PostgreSQL, set `J` after loading the environment in the batch script. Consider the CPU allocation, memory per process, and size of the quantum graph. For example, the two visits provide up to 18 independent CCDs for single-frame processing. On a node with eight allocated cores, start with `J=8` if each worker has enough memory. Run jobs that write to the same repository in sequence. The `-j` flag controls workers on one node. To use two nodes at once, run independent exercises in separate repositories. When combining data for a science analysis, use a consistent repository and consistent versions of the reference catalogs and calibrations.
 
 ### 15.2 Resume an interrupted run and locate products
 
-If a job stopped partway through, reload the environment and restore the original argument arrays. Keep the inputs, configuration, and RUN unchanged. For the example from Section 7, first make sure no other job is writing to the same repository.
+If a job stopped partway through, reload the environment and restore the original argument arrays. Keep the inputs, configuration, and RUN unchanged. For the example from Section 7, first make sure no other job is writing to the same repository. **Skip the final `pipetask run` if all 18 pairs and all upstream tasks are complete.**
 
 ```bash
 butler query-collections "$REPO" "$TAG/*"
 butler query-datasets "$REPO" calexp src --collections "$SF" --where "$PAIR"
 pipetask run "${single_args[@]}" --extend-run --skip-existing --register-dataset-types -j "$J"
 ```
+
+Once all 58 single-frame quanta had finished, `pipetask qgraph` with the same resume options reported `previously succeeded` for all five task types, followed by `QuantumGraph was empty` and exit status 1. Verify the successful counts and read back the expected products. Without those checks, an empty graph can also mean that the input collections or selection were wrong.
 
 `--skip-existing` skips each quantum whose outputs are complete. If a quantum left partial outputs, inspect the logs and write the replacement products to a separate RUN. After a successful repair, put that RUN first in a collection chain, ahead of the original results. If you change a reference catalog, flat, band, or task configuration, create a new output version and rerun the workflow from the first affected stage.
 
@@ -1109,6 +1237,7 @@ butler query-datasets "$REPO" deepDiff_differenceExp deepDiff_diaSrc --collectio
 
 | Symptom | Next step |
 | --- | --- |
+| `MissingDatasetTypeError` for `preSourceTable_visit` | Check both input datasets for each visit, then use the preview in Section 9.1 with `-b` and `--show task-graph`. |
 | `No module named wfst` or an unrecognized `WFC03642534` | Reload the environment on the execution node. Check `wfst.__file__` and the WFST metadata translator. This EXP-ID encodes exposure 364253 and detector 4. |
 | A flat lacks a pointing or rotation angle during ingest | Check the exposure type. Verify that the flat was registered as `flat` with the right filter and detector. Science exposures need a valid initial pointing and camera rotation angle. |
 | Empty quantum graph or missing flat | Query `raw → exposure → visit` in order. Check `WFST-G`, `WFST/calib`, the validity interval, time scale, and input collections. Select flats by exposure. |
@@ -1117,6 +1246,8 @@ butler query-datasets "$REPO" deepDiff_differenceExp deepDiff_diaSrc --collectio
 | Missing `recalibrated_star_unstandardized` | Apply `final_cfg` from Section 10 so that both the writer and reader use `source`. |
 | Cannot import `lsst.pipe.tasks.assembleCoadd` | Use `$COADD` from Section 11. This installation provides the coadd assembly task in `lsst.drp.tasks.assemble_coadd`. |
 | Conflicting `doWriteMatchesDenormalized` settings or missing deconvolved image | Use `mb_cfg` and all seven task labels in Section 12. Look for `deconvolved_deep_coadd`. |
+| `No PSF found in visit summary` and no `deepCoadd` after the template run | Read the PSF from the template visit’s `calexp` as in Section 13.1. Check the output datasets, contributing visits, and count maps. |
+| `BadSubtractionError` | Check `doSkySources` in Section 13.2, the blank positions, the difference image, the kernel stars, and the masks. Keep the quality thresholds and record the failed RUN. A difference image can exist after a failure, so also query `deepDiff_diaSrc`. |
 | Empty template, too few kernel stars, or `NoWorkFound` during subtraction | Compare the footprints of the two visits. Check `$ONLY`, the visits in the template, valid pixels, `src`, and the PSF. Choose a CCD with sufficient overlap and enough stars. |
 | Difference sources cluster around bad columns and bright stars | Overlay the masks and template coverage. Check saturation, registration, and the kernel fit. Record why you rejected each candidate. |
 

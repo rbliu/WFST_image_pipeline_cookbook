@@ -1,10 +1,14 @@
 # WFST Pipeline 使用手册｜用 LSST Science Pipelines 处理一夜观测
 
+> **开始前**　向教师领取个人 PostgreSQL 配置文件，确认计算节点能读 `DATA`、`STACK`、`OBS`、`MAIN` 和 `REF`。先按第 2 节填写教学环境的路径和分区名。请在共享盘上新建个人工作目录，原始数据只读。
+
 **从一夜的 g 波段数据，到同一片天空的叠加图与差分图**
 
 打开一张 WFST 图像，任选一颗星。它在天空的什么位置？两次曝光的亮度是否一致？两幅图相减后，它会消失吗？这三个问题分别用到天测、测光和图像差分。我们将从 5 次暮光平场和 10 次科学曝光出发，使用 `butler` 管理数据，用 `pipetask` 运行 LSST Science Pipelines，再用 Python 读回产品。
 
 本手册参考 [LSST Getting Started](https://pipelines.lsst.io/getting-started/index.html) 的练习顺序，命令采用服务器的 WFST 仪器包和项目配置。第 1–14 节按顺序在 **Linux 的 Bash** 中执行，标有“选做”的小节可跳过。每次运行后先看检查项，再继续下一节。第 15 节供批量提交和排错时查阅。
+
+**怎样核对结果？** 下文的实测数值来自 LSST b7722 环境。10 次科学曝光全部入库，主练习用 364253 和 364257 做单幅处理、联合定标和叠加，再用 364253 做模板，对 364257 的 CCD4 做图像差分。其余 8 次曝光只检查了单幅任务图。换数据或软件版本后，先核对输入和产品，再比较数值。
 
 | 学习路线 | 要解决的问题 | 最后拿到什么 |
 | --- | --- | --- |
@@ -54,15 +58,15 @@ WFST_quick_start/
 
 | 变量 | 本例取值或含义 | 读者要做的事 |
 | --- | --- | --- |
-| `WORK` | `$HOME/wfst_lesson_260810` | **换成个人可写的大容量目录**，首次使用空目录。需在运行作业的节点可访问 |
+| `WORK` | `$HOME/wfst_lesson_260810` | **换成个人可写的大容量共享目录**，首次使用空目录。公共数据目录只供读取，先检查空间和写权限 |
 | `DATA` | `/path/to/WFST_quick_start` | 填写练习数据根目录。换数据时同步修改日志、子目录和时间约定 |
 | `MAIN` | `/path/to/WFST_main` | 只读的 WFST 脚本、YAML 和配置目录 |
 | `STACK`、`OBS` | `/path/to/lsstsw`、`/path/to/obs_wfst` | 填写 LSST 环境和仪器包的安装目录。示例环境为 `lsst-scipipe-10.0.0`（Linux64），确认 Python 能导入 `wfst` |
 | `REF` | `/path/to/ref_cats` | 确认索引和索引内指向的 FITS 均可读 |
 | `REPO`、`TAG` | 个人仓库和输出集合前缀 | 从 `WORK`、用户名和练习版本派生。换配置时另取版本号 |
-| `J` | 一个 `pipetask` 启动的工作进程数 | 本例使用串行 SQLite。并行方案见第 15 节 |
+| `J` | 一个 `pipetask` 启动的工作进程数 | 从 `J=1` 开始，按第 15 节的节点资源和任务图调高 |
 
-135 个浮点图像仅工作副本就约占 43 GiB，平场中间文件、掩膜、方差和重采样图还需额外空间。先用 `df -h` 确认容量。下面的 Slurm 命令启动交互会话。将 `YOUR_PARTITION` 换成集群可用的分区名，按需调整时间和内存。
+135 张图像的 UTC 工作副本约占 43 GiB，实跑中主平场阶段另占约 24 GiB，两次曝光的单幅阶段约 22 GiB。加上联合定标、叠加、模板和差分，建议每人先预留 130 GiB 以上的共享空间。选做其余八次曝光需再预留空间。先用 `df -h` 确认容量。下面的 Slurm 命令启动交互会话。将 `YOUR_PARTITION` 换成集群可用的分区名，按需调整时间和内存。
 
 ```bash
 srun -p YOUR_PARTITION --nodes=1 --ntasks=1 --cpus-per-task=4 --mem=64G --time=08:00:00 --pty bash -l
@@ -91,7 +95,7 @@ setup -j -r "$OBS"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export MPLBACKEND=Agg
 export J=1
-export REPO="$WORK/repo"
+export REPO="$WORK/repo_pg"
 export DRP="$MAIN/pipelines/DRP_v29_refcat_ps1_griz.yaml"
 export COADD="$MAIN/coadd_test2/DRP_v29_coadd.yaml"
 export CP="$CP_PIPE_DIR/pipelines/_ingredients/cpFlat.yaml"
@@ -128,18 +132,37 @@ ls -l "$DRP" "$COADD" "$CP" "$MAIN/config/makeSkyMap.py"
 | Collection，集合 | `RUN` 保存一次运行的结果，`CHAINED` 按顺序查找多个集合，`TAGGED` 给选中的已有数据打标签，`CALIBRATION` 按有效时间提供标定文件 |
 | Registry 与 Datastore | 前者记录数据类型、编号、集合和对应关系，后者管理实际文件。使用 Butler 查询路径，避免手工猜文件名 |
 
+实跑时，SQLite 在教学集群的共享盘上建库会阻塞。这里用 PostgreSQL 存放 Butler 索引，图像和源表保存在个人工作目录。把 `--seed-config` 后的 `$HOME/config/my-butler-seed.yaml` 换成教师分配给你的文件。确认它指向个人的空 schema（数据库中分配给你的独立命名空间）。数据库认证由运行环境提供，配置和凭据留在本机。
+
 以下初始化命令在**全新的个人仓库**中执行一次。注册相机让管线认识 9 块 CCD 的位置、尺寸和滤光片。SkyMap 将天空划为大区（tract），再细分成小块（patch）。同一天区的多次曝光将投影到同一个像素网格。
 
 ```bash
-butler create "$REPO"
+(
+set -e
+butler create "$REPO" --seed-config "$HOME/config/my-butler-seed.yaml"
 butler register-instrument "$REPO" wfst._instrument.WFSTCamera
-butler write-curated-calibrations "$REPO" WFST --collection WFST/calib
+if ! butler write-curated-calibrations "$REPO" WFST --collection WFST/calib \
+     > "$WORK/logs/curated.log" 2>&1; then
+  cat "$WORK/logs/curated.log"
+  grep -Fxq 'LookupError: Package wfst_data not found' "$WORK/logs/curated.log" || exit 1
+fi
+python - <<'PY'
+from lsst.daf.butler import Butler
+import os
+b = Butler.from_config(os.environ["REPO"], writeable=False)
+cam = b.get("camera", instrument="WFST", collections=["WFST/calib"])
+assert sorted(d.getId() for d in cam) == list(range(9))
+print("相机读回成功", len(cam))
+PY
 butler register-skymap "$REPO" -C "$MAIN/config/makeSkyMap.py" -c name="$SKY"
 
 butler query-dimension-records "$REPO" detector --where "instrument='WFST'"
 butler query-datasets "$REPO" camera --collections WFST/calib
 butler query-datasets "$REPO" skyMap --collections skymaps
+)
 ```
+
+**遇到已知提示怎么办？** 本机 `write-curated-calibrations` 在写入相机后会报 `LookupError: Package wfst_data not found`。上面的命令保留日志，只对这一条已知报错继续检查。若从 `WFST/calib` 成功读回相机，且 CCD 编号正好是 0–8，就可以忽略该提示。其他错误或相机读回失败时，先查看 `logs/curated.log`。本次登记天区网格约用 6 分钟，最后一个 tract 打印后仍需等命令返回。
 
 **检查**　找到 CCD 编号 0–8、相机 `camera` 和 `wfst_rings_v1`。本项目选择 rings 分区，120 个环，TAN 投影，像素尺度 0.33 角秒，tract 之间重叠 1 角分。改变 SkyMap 后必须重新求 tract 与 patch 编号。
 
@@ -318,6 +341,8 @@ assert len(counts) == 15 and set(counts.values()) == {9}
 PY
 ```
 
+**实测结果**　15 次曝光各有 9 个 `raw`，共 45 张平场、90 张科学图。此次缺指向或转角的警告都来自暮光平场。遇到同类提示时，按 exposure 编号查观测类型，科学曝光需要有效指向和转角。
+
 <a id="single"></a>
 
 ## 6　从五次暮光曝光制作 master flat
@@ -365,7 +390,7 @@ pipetask run "${flat_args[@]}" --register-dataset-types -j "$J"
 butler query-datasets "$REPO" flat --collections "$FLAT"
 ```
 
-**检查**　核对 `WFST-G` 有 9 张平场，每个 detector 一张。用下面的代码看 CCD4 的响应分布。抽样只用于快速查看，主平场仍使用全分辨率。
+**检查**　核对 `WFST-G` 有 9 张平场，每个 detector 一张。逐片检查非有限或非正的响应，并对 CCD4 抽样查看分布。下方循环每次只打开一张图。
 
 ```bash
 python - <<'PY'
@@ -374,15 +399,24 @@ from lsst.daf.butler import Butler
 b = Butler.from_config(os.environ["REPO"], collections=[os.environ["FLAT"]])
 refs = b.query_datasets("flat")
 assert {r.dataId["detector"] for r in refs} == set(range(9)) and len(refs) == 9
-ref = next(r for r in refs if r.dataId["detector"] == 4)
-f = b.get(ref)
-a = f.image.array[::16, ::16]
-print("CCD4 响应分位数", np.nanpercentile(a, [5, 50, 95]))
-print("非正或无效像素抽样比例", np.mean(~np.isfinite(a) | (a <= 0)))
+for ref in sorted(refs, key=lambda r: r.dataId["detector"]):
+    f = b.get(ref)
+    a = f.image.array
+    invalid = ~np.isfinite(a) | (a <= 0)
+    y, x = np.nonzero(invalid)
+    print("CCD", ref.dataId["detector"], "无效像素", len(x),
+          "其中掩膜为零", (f.mask.array[invalid] == 0).sum())
+    if len(x):
+        print("零起点像素坐标范围", x.min(), x.max(), y.min(), y.max())
+    if ref.dataId["detector"] == 4:
+        print("CCD4 响应分位数", np.nanpercentile(a[::16, ::16], [5, 50, 95]))
+    del f, a, invalid
 PY
 ```
 
 这里沿用项目原生 `cpFlat` 的归一化和合并。另一个研究流程用 CCD4 有效区的同一个标量归一化整次曝光，两种做法应配套使用各自的预处理和标定文件。
+
+**实测结果**　CCD4 抽样响应的第 5、50、95 百分位约为 1.015、1.062、1.097。CCD0、2、3、5、7 共检出 21,705 个非有限或非正响应像素，这些像素的平场掩膜值均为零。CCD2 有 1,896 个负值，位于 x = 1518–1520、y = 3972–4615 的范围内（从零开始）。可用 `array[3972:4616, 1518:1521]` 放大检查，按 `invalid` 找出其中的异常像素。两次曝光在相同列都有异常。本课在 CCD4 做比较。分析全场时，单列孔径覆盖异常像素的源，结合掩膜核查。若要修正坏列，先在独立练习仓库中验证坏像素掩膜，再做平场校正。
 
 ### 6.3 给平场指定有效期
 
@@ -429,7 +463,7 @@ butler query-datasets "$REPO" visitSummary preSourceTable_visit --collections "$
 3. 同一个任务用 Gaia DR3 解出 WCS（像素到天球坐标的映射），用 PS1 和 WFST 颜色项求出 PhotoCalib（仪器通量到物理通量或星等的转换）。单幅配置对 PS1 参考星采用 `g ≤ 21` 的星等上限。
 4. `transformPreSourceTable` 把 `preSource` 整理为 `preSourceTable`，`consolidatePreSourceTable` 按曝光合成 `preSourceTable_visit`。`consolidateVisitSummary` 从每块 `calexp` 提取定标信息，汇总为 `visitSummary`。当前 `#single` 已包含这三步。
 
-**检查**　两次曝光的目标是 18 对 `calexp/src`，每次曝光各一份 `preSourceTable_visit` 和 `visitSummary`。对照 detector 编号查缺片。单独存在一份汇总表时，仍要检查表中有哪些 CCD。
+**检查**　两次曝光的目标是 18 对 `calexp/src`，每次曝光各一份 `preSourceTable_visit` 和 `visitSummary`。对照 detector 编号查缺片。单独存在一份汇总表时，仍要检查表中有哪些 CCD。 本次单幅任务图共有 58 个工作单元。按 364253、364257 的顺序，九块 CCD 的标准 `src` 合计分别为 276,432、326,352 行。
 
 | 产品 | 怎样使用 |
 | --- | --- |
@@ -474,6 +508,8 @@ lo, hi = np.nanpercentile(a, [10, 99.5])
 fig, ax = plt.subplots(figsize=(7, 7))
 ax.imshow(a, origin="lower", cmap="gray", vmin=lo, vmax=hi)
 ax.set_title("WFST g   364253   (8 px / display pixel)")
+ax.set_xlabel("x / 8")
+ax.set_ylabel("y / 8")
 fig.savefig(os.path.join(os.environ["WORK"], "plots/single.png"), dpi=160)
 for rec in src:
     f, e = rec.getPsfInstFlux(), rec.getPsfInstFluxErr()
@@ -492,7 +528,7 @@ else:
 PY
 ```
 
-打开 `plots/single.png`。灰度上下限只影响显示。制作九 CCD 总览时，从上到下按 `6 7 8 / 3 4 5 / 0 1 2` 排列，仅对 1、3、5 的显示副本用 `np.rot90(a, 1)` 逆时针转 90°。保留原生科学像素和 WCS。
+打开 `plots/single.png`。灰度上下限只影响显示。制作九 CCD 总览时，从上到下按 `6 7 8 / 3 4 5 / 0 1 2` 排列，仅对 1、3、5 的显示副本用 `np.rot90(a, 1)` 逆时针转 90°。保留原生科学像素和 WCS。 图上坐标乘 8 即为原图像素坐标。364253 的 CCD4 有 39,696 行 `src`。本次第一颗符合条件的星位于 (264.049257°, −5.903941°)，g = 18.67266 AB 等，信噪比为 79.75。
 
 **想一想**　用同样的方法读 364257，能直接用 364253 的源 ID 找到同一颗星吗？一次曝光内的 ID 只标识该次检测。跨曝光匹配要比较天球坐标。参阅 [LSST 读图与读表练习](https://pipelines.lsst.io/getting-started/display.html)。
 
@@ -507,10 +543,10 @@ PY
 ```bash
 butler query-datasets "$REPO" preSourceTable_visit visitSummary \
   --collections "$SF" --where "$PAIR"
-pipetask build -p "$DRP#jcal" --show tasks
+pipetask build -b "$REPO" -p "$DRP#jcal" --show task-graph
 ```
 
-两个 visit 都要有以上两项输入。`#jcal` 包含两个并列使用前级源表的任务。
+两个 visit 都要有以上两项输入。预览 `#jcal` 时，`-b "$REPO"` 让构图程序查询已登记的数据类型，`--show task-graph` 显示任务连接。本机使用 `--show tasks` 时无法解析 `preSourceTable_visit` 的两种存储类型声明，即使加上 `-b` 也会报错。下面两个任务都读取前级源表。
 
 - `isolatedStarAssociation` 把多次曝光中的孤立星关联起来，生成 `isolated_star_presources` 和 `isolated_star_presource_associations`。第 10 节会用它们重新选 PSF 星。
 - `jointcal` 读取 `preSourceTable_visit`、`visitSummary`、相机、Gaia 和 PS1，进行联合天测与联合测光。WFST 配置开启测光和颜色项。结果按天区和 visit 保存，每份表含若干 CCD。
@@ -531,6 +567,8 @@ butler query-datasets "$REPO" isolated_star_presources isolated_star_presource_a
 ```
 
 **检查**　同一曝光可能覆盖多个 tract，所以结果行数可以大于 2。比较两个联合解中的 `tract, visit` 组合，查看目标 CCD 是否同时具有 WCS 和 PhotoCalib。若只有单幅解，先检查前级星源、重叠范围和参考星分片。
+
+**学会看日志**　本批两个 visit 在 10 个 tract 上写出 20 份 WCS 表和 20 份测光表。联合拟合打印 `Potentially bad fit: High chi-squared/ndof`。本机版本在收敛后若 χ²/自由度 ≥ 4，会记录这条质量报警。每份表有 9 行。这里天测约 5.19、测光约 5.23。跨 tract 统计时按曝光和源去重。请继续读回最终使用的解，并按第 14 节检查同一批星的位置和星等差。PS1 的 `pm_ra` 格式引起的自行提示出现在测光阶段，请结合其前面的星表名识别。
 
 ## 10　把联合解传到图像叠加与最终源表
 
@@ -564,6 +602,8 @@ butler query-datasets "$REPO" finalVisitSummary sourceTable_visit --collections 
 | `updateVisitSummary` | 将新的 PSF、孔径改正和两个联合解汇入 `finalVisitSummary` |
 | `writeRecalibratedSourceTable` | 结合 `src` 和最终汇总生成 `source` |
 | `transformSourceTable`、`consolidateSourceTable` | 形成单 CCD 的 `sourceTable` 和按曝光汇总的 `sourceTable_visit` |
+
+日志里用 `Aperture correction for base_PsfFlux` 确认 PSF 通量的孔径改正。本批数据的 `ext_gaap_GaapFlux_1_15x_0_5` 没有合格参考源，不能用这列做已改正的测光。以下练习使用 PSF 通量。
 
 原来的 `calexp` 仍保留单幅解。后面直接重采样会读取 `finalVisitSummary` 中的 WCS、PhotoCalib、PSF 和孔径改正。下面检查 CCD4，并比较同一个像素在两套 WCS 下的坐标差。
 
@@ -659,7 +699,14 @@ bbox.grow(40)
 tiles = sorted(fields(b.get("calexp.wcs", **key), bbox))
 assert tiles
 print("差分模板候选块", tiles)
-clause = " OR ".join(f"(tract={t} AND patch={p})" for t, p in tiles)
+from collections import defaultdict
+by_tract = defaultdict(list)
+for t, p in tiles:
+    by_tract[t].append(p)
+clause = " OR ".join(
+    f"(tract={t} AND patch IN ({','.join(map(str, ps))}))"
+    for t, ps in sorted(by_tract.items())
+)
 with (Path(os.environ["WORK"]) / "fields.sh").open("w") as f:
     print(f"export TRACT={tr} PATCH={pa}", file=f)
     print("export TEMPLATE_TILES=" + shlex.quote("(" + clause + ")"), file=f)
@@ -669,6 +716,8 @@ source "$WORK/fields.sh"
 export CELL="skymap='$SKY' AND tract=$TRACT AND patch=$PATCH AND band='g'"
 echo "$CELL"
 ```
+
+实跑时，名义指向落在 8436/24，两次曝光共同覆盖最好的练习块为 8435/15，49 个采样点全部重叠。制作差分模板需要 4 个 tract 中的 20 个候选块。脚本为每个 tract 分别生成 `patch IN (...)`，既保留正确的配对，又缩短构图时间。若以前用旧版生成过 `fields.sh`，请重新执行本节代码，再进入第 13 节。
 
 优先检查共同覆盖点数接近 49 的块，实际覆盖以掩膜和输入次数图为准。若要换练习块，改 `TRACT` 和 `PATCH` 后重新定义 `CELL`。换终端时按顺序加载 `env.sh`、`fields.sh` 和上面的 `CELL` 定义。
 
@@ -722,7 +771,7 @@ print("双曝光覆盖比例", np.mean(n == 2))
 PY
 ```
 
-**检查**　`nImage=0` 表示无有效输入，1 表示只有一幅图贡献，2 表示两幅都有贡献。`deepCoadd_inputMap` 进一步给出输入在天空上的覆盖。比较深度时把 1 次和 2 次覆盖分开。
+**检查**　`nImage=0` 表示无有效输入，1 表示只有一幅图贡献，2 表示两幅都有贡献。`deepCoadd_inputMap` 进一步给出输入在天空上的覆盖。比较深度时把 1 次和 2 次覆盖分开。 本次 8435/15 的次数图为 4150 × 4150 像素，17,219,889 个像素有两次输入，111 个只有一次，零覆盖像素数为 0。
 
 ## 12　在叠加图上检测、去混叠和测光
 
@@ -753,6 +802,8 @@ butler query-datasets "$REPO" deepCoadd_ref --collections "$MB" \
 | mergeMeasurements | 为每个对象选定基准位置和形状 | `deepCoadd_ref`，按 tract 和 patch 存放 |
 | forcedPhotCoadd | 固定基准位置等参数，在每个波段测通量 | `deepCoadd_forced_src` |
 
+本次七步共用约 31 分钟，`measure` 约占 16 分钟，一个波段的一个 patch 对应一个测量工作单元。两次进度输出可能相隔约 10 分钟。用 `squeue` 查看状态，在日志中查找 `Measurement complete for`，作业结束后再查表。
+
 **为什么列出七个任务？** 本机 griz YAML 的 `#multiband` 缺少当前去混叠需要的 `deconvolve`。另外，仪器配置开启了完整匹配表输出，相应地要开启 `doMatchSources`。这里沿用已登记的 PS1 全名，省去重复登记 `ps1` 别名。需要做颜色分析时，先为同一 patch 准备多个波段的叠加图，再一起运行这七步，去掉只选 g 的限制。
 
 ### 在叠加图上标出检测到的源
@@ -774,13 +825,18 @@ a = im.image.array
 x = np.asarray(cat.getX()) - im.getX0()
 y = np.asarray(cat.getY()) - im.getY0()
 ok = np.isfinite(x) & np.isfinite(y)
-if "detect_isPrimary" in cat.schema.getNames():
-    ok &= cat["detect_isPrimary"]
-print("全部测量行、选中行", len(cat), ok.sum())
+primary = ok & cat["detect_isPrimary"]
+other = ok & ~primary & (cat["deblend_nChild"] == 0)
+print("全部测量行、主记录", len(cat), primary.sum())
+print("左侧有坐标的记录、属于当前 tract 内部的记录", (ok & (x < 1800)).sum(),
+      (ok & (x < 1800) & cat["detect_isTractInner"]).sum())
 lo, hi = np.nanpercentile(a[n > 0], [10, 99.5])
 fig, ax = plt.subplots(1, 2, figsize=(12, 6), layout="constrained")
 ax[0].imshow(a, origin="lower", cmap="gray", vmin=lo, vmax=hi)
-ax[0].scatter(x[ok], y[ok], s=9, facecolors="none", edgecolors="orange", linewidths=0.4)
+for label, mask, color in [("Other leaves", other, "#52dcf7"), ("Primary", primary, "orange")]:
+    ax[0].scatter(x[mask], y[mask], s=4, facecolors="none", edgecolors=color,
+                  linewidths=0.4, label=label)
+ax[0].legend(loc="lower center", ncol=2, markerscale=3)
 ax[0].set_title("Coadd and source positions")
 m = ax[1].imshow(n, origin="lower", cmap="viridis", vmin=0, vmax=2, interpolation="nearest")
 ax[1].set_title("Contributing visits")
@@ -789,7 +845,7 @@ fig.savefig(os.path.join(os.environ["WORK"], "plots/coadd.png"), dpi=180)
 PY
 ```
 
-`detect_isPrimary` 用于选出主要测量记录，减少相邻 patch 重叠和去混叠父源引起的重复计数。打开 `plots/coadd.png`，放大几颗孤立星，查看圆圈是否落在星像中心。
+`detect_isPrimary` 用于选出主要测量记录，减少相邻 patch 重叠和去混叠父源引起的重复计数。打开 `plots/coadd.png`，橙色表示主记录，蓝色是其他无子源记录。本批 8435/15 有 22,444 行测量，其中 6,047 行是主记录。`deepCoadd_ref` 和 `deepCoadd_forced_src` 也各有 22,444 行。图中 x < 1800 的区域有 10,215 行测量，都在当前 tract 主区域之外。只画主记录时，这一带会看起来没有源。对照次数图即可判断实际覆盖。放大几颗孤立星，查看圆圈是否落在星像中心。
 
 <a id="difference"></a>
 
@@ -817,12 +873,17 @@ butler query-datasets "$REPO" calexp visitSummary --collections "$ONLY"
 
 **检查**　所有行的 visit 均为 364253。确认有 `visitSummary` 和目标区域的 `calexp`。以下模板输入集合只含该标签、天区网格和相机标定。使用 11.1 计算的一组候选 patch，覆盖整个待测 CCD 及其边缘。
 
+**这一步的 PSF 从哪里读？** 这批数据的 `visitSummary` 有 WCS 和 PhotoCalib，PSF 和孔径改正保存在 `calexp` 里。只在这里加入 `makeDirectWarp:useVisitSummaryPsf=False`，让重采样读取同一曝光、同一 CCD 的 `calexp` 中的 PSF 和孔径改正。第 11 节的 `finalVisitSummary` 四项齐全，沿用原配置。
+
+**仅供旧版续跑。** 若已用旧命令建过 `$ONLY`，遇到 `No PSF found in visit summary` 且模板为空，请保留这个输入集合，重做第 11.1 节的天区选择，然后执行 `export TMPL="$TAG/template_psf_v02" DIA="$TAG/diff_psf_v02"`，用两个空 RUN 从下一个代码块开始。再次登录时，在加载 `env.sh` 后恢复这两个变量。
+
 ```bash
 source "$WORK/fields.sh"
 template_args=(
   -b "$REPO" -i "$ONLY,skymaps,WFST/calib" --output-run "$TMPL"
   -p "$COADD#coadd"
   -c makeDirectWarp:connections.visit_summary=visitSummary
+  -c makeDirectWarp:useVisitSummaryPsf=False
   -c selectDeepCoaddVisits:connections.visitSummaries=visitSummary
   -c assembleCoadd:doNImage=True
   -c assembleCoadd:assembleStaticSkyModel.calcErrorFromInputVariance=True
@@ -833,6 +894,8 @@ pipetask run "${template_args[@]}" --register-dataset-types -j "$J"
 butler query-datasets "$REPO" deepCoadd --collections "$TMPL"
 ```
 
+**核对实际模板。** 旧配置的 80 个工作单元全部结束，却没有写出模板。改用 `calexp` 中的 PSF 后，本次生成 20 张 `deepCoadd`，有效覆盖率为 76.6%–100%。每张图的输入都只有 364253，最大覆盖次数为 1。请用下面的代码逐块读回核对。
+
 单帧静态模型用输入方差估计误差。只有一次观测时，跨曝光比较无法可靠区分伪影。图像边缘的少量候选块可能没有有效覆盖。检查每块模板的真实输入，并在第 14 节确认 CCD4 中心附近有有效像素。
 
 ```bash
@@ -842,12 +905,13 @@ from lsst.daf.butler import Butler
 b = Butler.from_config(os.environ["REPO"], collections=[os.environ["TMPL"]])
 refs = b.query_datasets("deepCoadd", where="band='g'")
 assert refs, "没有模板图，请查看重采样与合并日志"
+print("实际生成的模板块数", len(refs))
 for ref in refs:
     im = b.get(ref)
     visits = {int(r.getId()) for r in im.getInfo().getCoaddInputs().visits}
     n = b.get("deepCoadd_nImage", dataId=ref.dataId).array
     print(ref.dataId["tract"], ref.dataId["patch"], visits, "有效覆盖", np.mean(n > 0))
-    assert visits == {364253} and n.max() == 1
+    assert visits == {364253} and n.max() == 1 and (n > 0).any()
 PY
 ```
 
@@ -881,7 +945,7 @@ tasks:
     config:
       connections.coaddName: deep
       connections.science: calexp
-      doSkySources: false
+      doSkySources: true
 YAML
 pipetask build -p "$WORK/config/difference.yaml" --show pipeline-graph
 ```
@@ -890,13 +954,22 @@ pipetask build -p "$WORK/config/difference.yaml" --show pipeline-graph
 2. `subtractImages` 用恒星求 Alard–Lupton 卷积核，匹配两图的星像和通量尺度，并拟合差异背景。`mode: auto` 按实际 PSF 决定卷积方向。保留匹配图 `deepDiff_matchedExp`、核 `deepDiff_psfMatchKernel`、核星 `deepDiff_psfMatchSources` 和检测前的 `deepDiff_differenceTempExp`。
 3. `detectAndMeasureDiaSource` 在差分图上找正、负残差，测量位置和通量，输出 `deepDiff_differenceExp` 和 `deepDiff_diaSrc`。DIA 是差分图像分析。这里的终点是单个历元的差分源表，跨夜关联与警报发布是后续工作。
 
+**从日志识别卷积方向**　这次实跑中，科学图的 PSF 半高全宽（FWHM）为 2.91 像素，模板为 3.22 像素。日志打印 `Template PSF size is greater: convolving science image`。管线把较清晰的科学图卷积到较宽的模板星像，再相减。这里 `deepDiff_matchedExp` 是按科学图范围裁剪并换算到科学图通量尺度的模板。判断卷积方向请读 `subtractImages` 日志。核拟合的 990 颗候选星中，702 颗参与空间拟合，288 颗被剔除。
+
+**为什么设置 `doSkySources: true`？** 图像相减后，两次观测的噪声都在。管线对每颗核星覆盖的像素区域（footprint）求差分像素绝对值的均值，减去空白天区同一统计量的平均值，将结果取绝对值，再除以科学图中该区域像素绝对值的均值。管线对所有核星的残差比求均值和标准差，门槛分别是 0.2 和 0.4。空白采样改变质检统计和源表内容，差分像素及质量门槛保持原样。
+
+原版关闭空白天区采样，残差比均值为 0.498，触发 `BadSubtractionError`。沿用同一张差分图和同一批核星，加入 100 个空白位置后，均值为 0.0555，标准差为 0.1270。这个比值用于检查图减残差，点源测光精度另见第 14.2 节。`sky_source=True` 是空白位置，统计天体时要分开计数。
+
 ### 13.3 对 364257 的 CCD4 做图减
 
+**首次执行**请运行下方命令。若已有差分中间产品，只有 `detectAndMeasureDiaSource` 报 `BadSubtractionError`，直接看本节下方的“仅重跑差分测量”。
+
 ```bash
+source "$WORK/fields.sh"
 export TARGET="instrument='WFST' AND visit=364257 AND detector=4 AND band='g'"
 diff_args=(
   -b "$REPO" -i "$TMPL,$SF,skymaps,WFST/calib" --output-run "$DIA"
-  -p "$WORK/config/difference.yaml" -d "$TARGET"
+  -p "$WORK/config/difference.yaml" -d "$TARGET AND skymap='$SKY' AND $TEMPLATE_TILES"
 )
 pipetask qgraph "${diff_args[@]}" --show graph
 pipetask run "${diff_args[@]}" --register-dataset-types -j "$J"
@@ -905,7 +978,40 @@ butler query-datasets "$REPO" deepDiff_templateExp deepDiff_matchedExp \
   --collections "$DIA" --where "$TARGET" --show-uri
 ```
 
-**检查**　输入集合中有 `$TMPL`，没有 `$STACKED` 或包含双帧叠加的链。预期每个差分任务各处理一次 CCD4。目标范围的限定只针对待测图。模板已经由上一步的集合单独确定。
+**检查**　输入集合中有 `$TMPL`，没有 `$STACKED` 或包含双帧叠加的链。预期每个差分任务各处理一次 CCD4。`$TARGET` 选择待测曝光和 CCD。`$TEMPLATE_TILES` 限定相交的模板块，来自第 11.1 节，保留其中所有 tract。查询差分产品时只用 `$TARGET`。本例加入天区限制后，构图从接近 3 分钟缩短到约 9 秒，选取的 20 份模板完全相同。
+
+#### 仅重跑差分测量（旧版续跑）
+
+如果本节已经成功写出 `deepDiff_templateExp`、`deepDiff_matchedExp`、`deepDiff_differenceTempExp` 和 `deepDiff_psfMatchSources`，仅最后的 `detectAndMeasureDiaSource` 因上述比值报错，可按下列步骤续跑。若上面的三个任务已全部成功，直接进入第 14 节。
+
+1. 记下旧差分 RUN，由 `$DIA` 指向它。保留旧版 YAML，再按第 13.2 节把含 `doSkySources: true` 的新版写入 `$WORK/config/difference.yaml`。
+2. 执行以下代码，在新的 RUN 中仅重跑测量。集合链按顺序优先读取新结果。新的 RUN 和链名首次使用时应为空。切换终端时先加载环境，再恢复实际使用的集合变量。
+
+```bash
+(
+set -e
+IN="$DIA"
+OUT="$TAG/diff_sky_v03"
+READY="$TAG/diff_ready_v03"
+TARGET="instrument='WFST' AND visit=364257 AND detector=4 AND band='g'"
+retry=(
+  -b "$REPO" -i "$IN,$SF,skymaps,WFST/calib" --output-run "$OUT"
+  -p "$WORK/config/difference.yaml#detectAndMeasureDiaSource" -d "$TARGET"
+)
+pipetask qgraph "${retry[@]}" --show graph
+pipetask run "${retry[@]}" --register-dataset-types -j 1
+butler query-datasets "$REPO" deepDiff_differenceExp deepDiff_diaSrc \
+  --collections "$OUT" --where "$TARGET" --show-uri
+butler collection-chain "$REPO" "$READY" "$OUT" "$IN"
+)
+if [[ $? -eq 0 ]]; then
+    export DIA="$TAG/diff_ready_v03"
+else
+    echo "请检查续跑日志，保留原 DIA 值"
+fi
+```
+
+检查 `deepDiff_differenceExp` 和 `deepDiff_diaSrc` 都从新 RUN 读出。第一轮报错后留在旧 RUN 中的差分图只用于排查。 重新打开终端时，在 `source ./env.sh` 后执行 `export DIA="$TAG/diff_ready_v03"`，以便第 14 节沿集合链读回产品。若你更改了链名，请填入实际名称。
 
 ## 14　把结果摆在一起看
 
@@ -924,7 +1030,12 @@ sci = b.get("calexp", **key)
 tpl = b.get("deepDiff_templateExp", **key)
 dif = b.get("deepDiff_differenceExp", **key)
 cat = b.get("deepDiff_diaSrc", **key)
-print("差分源数", len(cat))
+sky = np.asarray(cat["sky_source"], dtype=bool)
+print("全部记录、空白位置、检测候选", len(cat), sky.sum(), (~sky).sum())
+cat = cat[~sky].copy(deep=True)
+for field in ("ip_diffim_DipoleFit_flag", "base_PsfFlux_flag"):
+    if field in cat.schema.getNames():
+        print(field, "标记行数", int(cat[field].sum()))
 x, y = sci.getBBox().getCenterX(), sci.getBBox().getCenterY()
 fig, axes = plt.subplots(1, 3, figsize=(13, 4.5), layout="constrained")
 for ax, exp, title in zip(axes, (sci, tpl, dif), ("Science", "Template", "Difference")):
@@ -947,7 +1058,13 @@ fig.savefig(os.path.join(os.environ["WORK"], "plots/difference.png"), dpi=170)
 PY
 ```
 
+**先查数量和测量标志。** 两轮检测的正、负峰数不能直接相加。本次合并后有 4,804 个检测对象，另加 100 个空白位置。按像素质量剔除 472 个对象后，`deepDiff_diaSrc` 有 4,432 行，其中 4,332 个检测候选、100 个空白位置。98 个候选同时带有 `ip_diffim_DipoleFit_flag` 和 `base_PsfFlux_flag`。
+
+`DipoleFitPlugin` 尝试拟合相邻的一正一负两个星像。`InvalidPsfError` 表示某个拟合位置无法取得有输入支持的 PSF。拟合过程中试探的位置和最终质心可能不同。按日志中的源 ID 查表，对照拟合标志、掩膜和模板覆盖。保留失败记录供排查，跳过相应的拟合参数。
+
 打开 `plots/difference.png`。把 `x, y` 换成差分源表中某一行的 `getX(), getY()`，即可查看具体候选体。靠边的候选要缩小切图半径，保证三幅图都覆盖该区域。
+
+**试着辨认两个例子。** 在绘图前分别设 `x, y = 6141, 2171` 和 `x, y = 7684, 2933`，将 `sl` 改为 `sl = np.s_[j-40:j+41, i-40:i+41]`，每次用不同文件名保存 81 × 81 像素的切图。第一颗星在两幅输入图中都很清楚，差分后 15 像素内没有检测候选。第二处的斜亮迹只出现在科学图中，差分图上还可见亮星的正负双斑。该候选带有条纹和拟合失败标志，先按伪影检查。
 
 | 看到的现象 | 优先检查什么 |
 | --- | --- |
@@ -1007,8 +1124,11 @@ PY
 ```
 
 - `Δg = g(364257) − g(364253)`。正值表示第二次测得更暗。中位数描述整体偏移，`σMAD = 1.4826 × median(|Δg − median(Δg)|)` 描述重复测量散布。P68 是 68% 的匹配星位置差小于的角距离。
-- 这些星参与同一场的联合解，结果用于评价两次曝光的内部一致性。测绝对精度时，另选未参与拟合的参考星，Gaia 坐标传播到观测历元，PS1 星等按相同颜色项变换。记录筛选前后数量，按亮度、位置和拥挤程度分组。
+- 本次 CCD4 匹配到 3,087 对恒星。用同一批星对比，单幅定标的 Δg 中位数为 −0.00519 mag，σMAD 为 0.02454 mag，位置差 P68 为 66.36 mas。换用联合定标后依次为 −0.00106 mag、0.02457 mag 和 48.99 mas。星等差中位数的绝对值和位置差减小，测光散布基本相同。要复现两组统计，可再用 `visitSummary` 运行一遍，并按两次曝光的源 ID 对取交集。
+- 评估样本与定标星可能重叠，结果用于评价两次曝光的内部一致性。测绝对精度时，另选未参与拟合的参考星，Gaia 坐标传播到观测历元，PS1 星等按相同颜色项变换。记录筛选前后数量，按亮度、位置和拥挤程度分组。
 - 评估叠加深度时，在 `deepCoadd_nImage` 相同的区域避开源和坏像素，放置等半径的空白孔径，用孔径总通量的稳健散布估计噪声。若已换为 nJy，孔径 5σ 深度为 `31.4 − 2.5 log10(5 × σ孔径 / nJy)` AB 等。报告孔径半径、包围能量改正和覆盖次数。重采样会使邻近像素的噪声相关。
+
+本次在 `deepCoadd_calexp` 的双曝光区放置 5,000 个互不重叠的空白孔径，半径 4 像素（1.32″）。避开检测源中心 12 像素以内的区域以及检测、坏点、饱和和插值像素。孔径总通量的 σMAD 为 1,261 nJy，逐像素方差求和再开方得到的噪声中位数只有 717 nJy。按实测噪声计算，5σ 孔径深度为 g = 21.90 AB 等。150 个位置的 PSF 包围能量比例中位数为 0.874，折算成点源总通量深度约为 21.75 AB 等。
 
 **练习产出**　保留 `plots/single.png`、`plots/coadd.png` 和 `plots/difference.png`，记录单幅和叠加源表、差分图与候选表的 Butler 标识或 URI。选一颗在图减后消失的普通恒星和一个有残差的位置，说明判断依据。若没有可信变化源，可以展示一处典型伪影。
 
@@ -1067,31 +1187,39 @@ CHECK
 最后检查脚本语法并依次提交。`afterok` 要求前一个作业成功退出，前面的产品检查可避免缺片时直接开始下一步。
 
 ```bash
+(
+set -e
 for f in run_stage.sbatch single.sh joint.sh final.sh
 do
-  bash -n "$f" || break
+  bash -n "$f"
 done
-# 确认四个脚本均无语法错误后，再执行以下提交命令
+# 只有四个脚本均无语法错误时，才提交
 jid=$(sbatch --parsable --job-name=wfst_single run_stage.sbatch single.sh)
 j2=$(sbatch --parsable --dependency=afterok:"$jid" --job-name=wfst_joint run_stage.sbatch joint.sh)
 j3=$(sbatch --parsable --dependency=afterok:"$j2" --job-name=wfst_final run_stage.sbatch final.sh)
-squeue -u "$USER"
-sacct -j "$jid,$j2,$j3" --format=JobID,JobName,State,Elapsed,ExitCode
+echo "single=$jid joint=$j2 final=$j3"
+squeue -j "$jid,$j2,$j3" -o "%.12i %.18j %.12T %.10M %R"
+)
+# 等作业开始后可另开终端，在工作目录下阅读日志
+# 假设上面打印 single=12345，使用实际编号替换 12345
+# tail -n 30 logs/wfst_single-12345.out
 ```
 
-本例用默认 SQLite，保持一个写入作业、`J=1`。较大项目可在空目录使用机房提供的**个人 PostgreSQL schema** 配置，例如将第 3 节的建库命令换成 `butler create "$REPO" --seed-config "$HOME/config/my-butler-seed.yaml"`。先确认配置指向自己的空 schema，认证由集群环境提供。不同并行练习用不同仓库和 schema。
+这套集群关闭了 SLURM 作业记账，`sacct` 会提示 `Slurm accounting storage is disabled`。运行时看 `squeue`，退出后核对日志、Butler 产品及其读回结果。作业中断时，先检查依赖作业，避免同一阶段重复提交。
 
 使用 PostgreSQL 时，可在批脚本加载环境后按分配的 CPU、内存和任务图大小设置 `J`。例如两次曝光的单幅阶段最多同时展开 18 个 CCD 工作单元，单节点申请 8 核时可先用 `J=8` 并留足每进程内存。同一仓库的写入作业依次运行。`-j` 只控制本节点。要同时用两台机器，可让两个独立仓库各跑一组练习。正式合并数据时须使用一致的仓库、星表和标定版本。
 
 ### 15.2 续跑与查找产品
 
-同一输入、同一配置、同一 RUN 中途停止时，重新加载环境并恢复原来的参数数组。例如第 7 节可执行下列命令。先确认没有其他作业在写同一个仓库。
+同一输入、同一配置、同一 RUN 中途停止时，重新加载环境并恢复原来的参数数组。例如第 7 节可执行下列命令。先确认没有其他作业在写同一个仓库。 **若 18 对产品和全部上游任务均已完成，跳过最后一条 `pipetask run`。**
 
 ```bash
 butler query-collections "$REPO" "$TAG/*"
 butler query-datasets "$REPO" calexp src --collections "$SF" --where "$PAIR"
 pipetask run "${single_args[@]}" --extend-run --skip-existing --register-dataset-types -j "$J"
 ```
+
+本例两次曝光的 58 项单幅任务全部完成后，使用 `pipetask qgraph` 加同样的续跑参数会列出 5 类任务的 `previously succeeded`，随后返回 `QuantumGraph was empty` 和退出码 1。请先核对各类任务成功数和全部预期产品。没有这些证据时，空图也可能来自输入集合或筛选条件错误。
 
 `--skip-existing` 按任务工作单元跳过输出已齐全的部分。若同一单元留下部分输出，先查日志并另设修复 RUN，成功后用集合链把修复结果排在旧结果前。改变参考星表、平场、波段或任务配置时，建立新版本输出，并从第一个受影响的阶段向后生成产品。
 
@@ -1107,6 +1235,7 @@ butler query-datasets "$REPO" deepDiff_differenceExp deepDiff_diaSrc --collectio
 
 | 现象 | 下一步 |
 | --- | --- |
+| `preSourceTable_visit` 报 `MissingDatasetTypeError` | 先确认两份输入都在，用第 9.1 节带 `-b` 和 `--show task-graph` 的预览命令 |
 | `No module named wfst` 或不认识 `WFC03642534` | 在执行任务的节点重新加载环境，检查 `wfst.__file__` 和 WFST 元数据读取器。这个 EXP-ID 对应 exposure 364253、detector 4 |
 | 入库时平场缺指向或转角 | 区分平场和科学帧。先查平场是否已按 `flat` 登记、滤片与 CCD 是否正确。科学帧须有有效的初始指向和相机转角 |
 | 任务图为空或查不到 flat | 按 `raw → exposure → visit` 查询。检查 `WFST-G`、`WFST/calib`、有效期、时间系统和输入集合。平场用 exposure 筛选 |
@@ -1115,6 +1244,8 @@ butler query-datasets "$REPO" deepDiff_differenceExp deepDiff_diaSrc --collectio
 | `recalibrated_star_unstandardized` 缺失 | 用第 10 节的 `final_cfg` 统一 `source` 的写入和读取连接 |
 | 找不到 `lsst.pipe.tasks.assembleCoadd` | 使用第 11 节的 `$COADD`。该环境已将组装叠加图的任务移到 `lsst.drp.tasks.assemble_coadd` |
 | `doWriteMatchesDenormalized` 冲突或缺反卷积图 | 使用第 12 节的 `mb_cfg` 和完整的七个标签，查看 `deconvolved_deep_coadd` 是否产生 |
+| `No PSF found in visit summary`，任务结束却找不到 `deepCoadd` | 按第 13.1 节从模板曝光的 `calexp` 读取 PSF。查询输出并检查输入曝光号和覆盖次数 |
+| `BadSubtractionError` | 查第 13.2 节是否开启 `doSkySources`，核对空白位置数、差分图、核星和掩膜。保留质量阈值，记录失败 RUN。失败时可能已写差分图，必须再查 `deepDiff_diaSrc` |
 | 模板为空、核星太少或图减 `NoWorkFound` | 比较两次曝光覆盖，检查 `$ONLY`、模板中的 visit、有效像素、`src` 和 PSF。优先选择重叠充分、有足够恒星的 CCD |
 | 差分图有候选，但集中在坏列和亮星周围 | 叠加显示掩膜和模板覆盖，检查饱和、配准与核拟合。记录被排除候选的原因 |
 

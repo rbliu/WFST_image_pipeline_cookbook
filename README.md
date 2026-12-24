@@ -24,6 +24,10 @@ Process one night of WFST g-band observations with the LSST Science Pipelines. B
 
 This repository contains the guides and command examples. The teaching server hosts the images, reference catalogs, and WFST configuration files. Use Bash on Linux and replace the `/path/to/…` paths in Section 2 and `YOUR_PARTITION` in Sections 2 and 15 with your local paths and Slurm partition before creating a Butler repository in your own working directory. The example images have already undergone overscan and bias subtraction, and the readout channels of each CCD have been assembled.
 
+实跑时，SQLite 在教学集群的共享盘上建库遇到阻塞。第 3 节改用 PostgreSQL，请提前向教师领取指向个人空 schema 的配置文件。主练习建议预留至少 130 GiB 共享空间。第 13 节和第 15 节说明如何从旧版中断处继续。
+
+SQLite stalled on shared storage during the classroom run. Section 3 uses PostgreSQL. Ask your instructor for a configuration file that points to your own empty schema, and allow at least 130 GiB of shared storage for the main exercise. Sections 13 and 15 explain how to resume an interrupted run.
+
 ## 版权与引用 · Copyright and citation
 
 ### LSST Science Pipelines
