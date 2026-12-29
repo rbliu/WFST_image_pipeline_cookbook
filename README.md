@@ -2,6 +2,8 @@
 
 **[中文手册](./WFST_pipe_cookbook.md) · [English cookbook](./WFST_pipe_cookbook_en.md)**
 
+**Fast-track 快速处理管线 · Fast-track pipeline:** [中文](./WFST_fast_track.md) · [English](./WFST_fast_track_en.md)
+
 用 LSST Science Pipelines 处理 WFST 一夜的 g 波段观测。先用 5 次暮光曝光制作主平场，再从 10 次科学曝光中选取同一天区的两次观测。叠加时合并两次曝光，图像差分时只用较早的 364253 制作模板，在 364257 中寻找亮度变化。
 
 Process one night of WFST g-band observations with the LSST Science Pipelines. Build master flats from five twilight exposures, then select two of the ten science exposures that cover the same field. Combine both visits for a deeper image. To look for changes in visit 364257, build a separate template from the earlier visit, 364253.
